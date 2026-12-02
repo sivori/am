@@ -14,7 +14,7 @@ use crate::{
 
 use anstream::ColorChoice;
 use clap::Parser;
-use crossterm::{cursor, execute, queue, terminal};
+use crossterm::{cursor, execute, queue, style, terminal};
 use eyre::{Result, eyre};
 use owo_colors::OwoColorize as _;
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
@@ -55,6 +55,8 @@ pub struct NowOptions {
 
 /// Height of the bar animation, in terminal rows.
 const BAR_ROWS: usize = 3;
+/// Rows above the bars: name, artist · album, progress, playlist, spacer.
+const TEXT_ROWS: usize = 5;
 /// Never draw more bars than this, however wide the terminal is.
 const MAX_BARS: usize = 32;
 /// Space between the art and the text column.
@@ -106,9 +108,44 @@ struct PlaybackState {
     artwork_pending: bool,
     bars: Bars,
     last_frame: Option<Instant>,
-    /// Lines printed by the previous frame, so the next one can move back
-    /// over exactly that many.
+    /// Terminal rows the previous frame occupied (after wrapping), so the
+    /// next one can move back over exactly that many.
     frame_height: usize,
+    /// Terminal size at the previous frame, to notice resizes.
+    viewport: Option<Viewport>,
+}
+
+/// The terminal area watch mode draws into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Viewport {
+    cols: usize,
+    rows: usize,
+}
+
+impl Viewport {
+    const FALLBACK: Self = Self { cols: 80, rows: 24 };
+
+    fn current() -> Self {
+        terminal::size()
+            .ok()
+            .filter(|&(cols, rows)| cols > 0 && rows > 0)
+            .map_or(Self::FALLBACK, |(cols, rows)| Self {
+                cols: cols.into(),
+                rows: rows.into(),
+            })
+    }
+
+    /// Rows a frame may use. Every line ends in a newline, so a frame as
+    /// tall as the terminal would scroll it — and flood the scrollback — on
+    /// every redraw. Keep one row free.
+    fn max_rows(self) -> usize {
+        self.rows.saturating_sub(1).max(1)
+    }
+}
+
+/// Terminal rows `line` occupies once the terminal wraps it.
+fn physical_rows(line: &str, cols: usize) -> usize {
+    visible_width(line).div_ceil(cols.max(1)).max(1)
 }
 
 #[derive(Debug)]
@@ -315,12 +352,17 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(term_width: usize, visuals: Visuals, art_available: bool) -> Self {
+    fn new(term_width: usize, max_rows: usize, visuals: Visuals, art_available: bool) -> Self {
         // Leave the last column empty: printing into it makes some terminals
         // wrap, which would throw off the line count used to redraw.
         let usable = term_width.saturating_sub(1);
 
-        let art = visuals.art && art_available && usable >= ART_COLS + ART_GAP + MIN_TEXT_WIDTH;
+        // In a short pane, drop the bars first, then the art, so the frame
+        // never needs more rows than the terminal has.
+        let art = visuals.art
+            && art_available
+            && max_rows >= ART_ROWS
+            && usable >= ART_COLS + ART_GAP + MIN_TEXT_WIDTH;
 
         let text_width = if art {
             usable - ART_COLS - ART_GAP
@@ -328,7 +370,7 @@ impl Layout {
             usable
         };
 
-        let bar_count = if visuals.bars {
+        let bar_count = if visuals.bars && max_rows >= TEXT_ROWS + BAR_ROWS {
             text_width.div_ceil(2).min(MAX_BARS)
         } else {
             0
@@ -480,10 +522,13 @@ fn visual_frame(
 }
 
 fn update_display(data: &mut PlaybackState, options: &NowOptions) -> Result<()> {
+    let viewport = options.watch.then(Viewport::current);
+
     let lines = if let Some(visuals) = data.visuals {
-        let width = terminal::size().map_or(80, |(w, _)| usize::from(w));
+        let vp = viewport.unwrap_or(Viewport::FALLBACK);
         let layout = Layout::new(
-            width,
+            vp.cols,
+            vp.max_rows(),
             visuals,
             data.artwork.is_some() || data.artwork_pending,
         );
@@ -501,44 +546,103 @@ fn update_display(data: &mut PlaybackState, options: &NowOptions) -> Result<()> 
         plain_frame(data, options)?
     };
 
-    data.frame_height = write_frame(&lines, data.frame_height, options.watch)?;
+    let resized = data.viewport.is_some() && data.viewport != viewport;
+    data.viewport = viewport;
+    data.frame_height = write_frame(&lines, data.frame_height, viewport, resized)?;
 
     Ok(())
 }
 
-/// Write a whole frame in one go. In watch mode, first move back over the
-/// previous frame and clear it, all inside a synchronized update so the
-/// terminal paints the result at once instead of flickering.
-fn write_frame(lines: &[String], previous_height: usize, watch: bool) -> Result<usize> {
+/// Write a whole frame in one go and return the terminal rows it used.
+///
+/// In watch mode (`viewport` is set), first move back over the previous
+/// frame and clear it, all inside a synchronized update so the terminal
+/// paints the result at once instead of flickering. Rows are counted after
+/// wrapping, and the frame is cut off at the viewport's height, so a long
+/// line or a short pane can't leave stale copies behind or scroll.
+fn write_frame(
+    lines: &[String],
+    previous_rows: usize,
+    viewport: Option<Viewport>,
+    resized: bool,
+) -> Result<usize> {
     let mut raw = stdout().lock();
 
-    if watch {
-        queue!(raw, terminal::BeginSynchronizedUpdate)?;
-
-        // Relative movement survives the terminal scrolling, unlike a saved
-        // absolute cursor position.
-        match u16::try_from(previous_height) {
-            Ok(n) if n > 0 => queue!(raw, cursor::MoveToPreviousLine(n))?,
-            _ => queue!(raw, cursor::MoveToColumn(0))?,
-        }
-
-        queue!(raw, terminal::Clear(terminal::ClearType::FromCursorDown))?;
-    }
-
-    {
+    let Some(viewport) = viewport else {
         let mut out = anstream::AutoStream::auto(&mut raw);
         for line in lines {
             writeln!(out, "{line}")?;
         }
+        out.flush()?;
+        return Ok(0);
+    };
+
+    queue!(raw, terminal::BeginSynchronizedUpdate)?;
+
+    // Rows the previous frame left on screen that this one must blank out.
+    let mut stale_rows = previous_rows;
+
+    if resized {
+        // A resize reflows what's on screen, so the previous frame's row
+        // count no longer holds. Start over on a clean screen.
+        queue!(
+            raw,
+            terminal::Clear(terminal::ClearType::All),
+            cursor::MoveTo(0, 0)
+        )?;
+        stale_rows = 0;
+    } else {
+        // Relative movement survives the terminal scrolling, unlike a saved
+        // absolute cursor position.
+        match u16::try_from(previous_rows) {
+            Ok(n) if n > 0 => queue!(raw, cursor::MoveToPreviousLine(n))?,
+            _ => queue!(raw, cursor::MoveToColumn(0))?,
+        }
     }
 
-    if watch {
-        queue!(raw, terminal::EndSynchronizedUpdate)?;
+    // Overwrite the old frame in place, erasing the tail of each row,
+    // instead of clearing the region first: tmux treats "erase below" from
+    // the top-left corner as a full-screen clear and (with its default
+    // `scroll-on-clear`) pushes the old frame into scrollback — at 12 fps.
+    //
+    // The erase goes straight to the terminal, not through anstream, which
+    // strips every escape sequence when colour is off.
+    let choice = anstream::AutoStream::choice(&raw);
+    let max_rows = viewport.max_rows();
+    let mut used = 0;
+
+    for line in lines {
+        let rows = physical_rows(line, viewport.cols);
+        if used + rows > max_rows {
+            break;
+        }
+        write!(anstream::AutoStream::new(&mut raw, choice), "{line}")?;
+        end_row(&mut raw)?;
+        used += rows;
     }
 
+    // If the previous frame was taller, blank its leftover rows. They stay
+    // part of this frame so the next redraw starts from the same place.
+    while used < stale_rows.min(max_rows) {
+        end_row(&mut raw)?;
+        used += 1;
+    }
+
+    queue!(raw, terminal::EndSynchronizedUpdate)?;
     raw.flush()?;
 
-    Ok(lines.len())
+    Ok(used)
+}
+
+/// Reset attributes, erase to the end of the row, and move to the next one.
+fn end_row(raw: &mut impl std::io::Write) -> Result<()> {
+    queue!(
+        raw,
+        style::SetAttribute(style::Attribute::Reset),
+        terminal::Clear(terminal::ClearType::UntilNewLine)
+    )?;
+    raw.write_all(b"\n")?;
+    Ok(())
 }
 
 async fn receive_delta(
@@ -728,6 +832,7 @@ pub async fn now(options: NowOptions) -> Result<()> {
                 bars: Bars::default(),
                 last_frame: None,
                 frame_height: 0,
+                viewport: None,
             };
 
             loop {
@@ -809,13 +914,14 @@ mod tests {
             bars: Bars::new("ABC"),
             last_frame: None,
             frame_height: 0,
+            viewport: None,
         }
     }
 
     #[test]
     fn layout_reserves_art_only_when_it_fits() {
         assert_eq!(
-            Layout::new(80, BOTH, true),
+            Layout::new(80, 23, BOTH, true),
             Layout {
                 art: true,
                 text_width: 79 - ART_COLS - ART_GAP,
@@ -823,12 +929,13 @@ mod tests {
             }
         );
         // Too narrow for art + a readable text column: art is dropped.
-        assert!(!Layout::new(ART_COLS + ART_GAP + MIN_TEXT_WIDTH, BOTH, true).art);
-        assert!(!Layout::new(200, BOTH, false).art);
-        assert_eq!(Layout::new(200, BOTH, false).bar_count, MAX_BARS);
+        assert!(!Layout::new(ART_COLS + ART_GAP + MIN_TEXT_WIDTH, 23, BOTH, true).art);
+        assert!(!Layout::new(200, 23, BOTH, false).art);
+        assert_eq!(Layout::new(200, 23, BOTH, false).bar_count, MAX_BARS);
         assert_eq!(
             Layout::new(
                 80,
+                23,
                 Visuals {
                     art: true,
                     bars: false
@@ -838,6 +945,46 @@ mod tests {
             .bar_count,
             0
         );
+    }
+
+    #[test]
+    fn short_panes_drop_bars_then_art() {
+        // 8 rows available: art + bars fit exactly.
+        let full = Layout::new(100, 8, BOTH, true);
+        assert!(full.art && full.bar_count > 0);
+
+        // 7 rows: no room for the 8-row art or the bars.
+        let short = Layout::new(100, 7, BOTH, true);
+        assert!(!short.art);
+        assert_eq!(short.bar_count, 0);
+
+        // Whatever the height, the frame fits it.
+        for max_rows in 1..12 {
+            let layout = Layout::new(100, max_rows, BOTH, true);
+            let mut data = playing_state("Song");
+            data.bars.advance(0.5, true, layout.bar_count);
+            let lines = visual_frame(&data, &options(), &layout).unwrap();
+            assert!(
+                lines.len() <= max_rows.max(4),
+                "{max_rows}: {}",
+                lines.len()
+            );
+        }
+    }
+
+    #[test]
+    fn physical_rows_counts_wrapping() {
+        assert_eq!(physical_rows("", 40), 1);
+        assert_eq!(physical_rows("\x1b[1mabc\x1b[0m", 40), 1);
+        assert_eq!(physical_rows(&"x".repeat(40), 40), 1);
+        assert_eq!(physical_rows(&"x".repeat(41), 40), 2);
+        assert_eq!(physical_rows(&"東".repeat(30), 40), 2);
+    }
+
+    #[test]
+    fn viewport_keeps_a_row_free() {
+        assert_eq!(Viewport { cols: 80, rows: 9 }.max_rows(), 8);
+        assert_eq!(Viewport { cols: 80, rows: 1 }.max_rows(), 1);
     }
 
     #[test]
@@ -867,7 +1014,7 @@ mod tests {
     fn visual_frame_has_art_column_and_never_overflows() {
         for width in [40usize, 60, 80, 120] {
             let mut data = playing_state(&"Very Long Song Title ".repeat(8));
-            let layout = Layout::new(width, BOTH, true);
+            let layout = Layout::new(width, 23, BOTH, true);
             data.bars.advance(0.5, true, layout.bar_count);
 
             let lines = visual_frame(&data, &options(), &layout).unwrap();
@@ -886,7 +1033,7 @@ mod tests {
     #[test]
     fn visual_frame_text_order() {
         let data = playing_state("Bohemian Rhapsody");
-        let layout = Layout::new(100, BOTH, true);
+        let layout = Layout::new(100, 23, BOTH, true);
         let lines: Vec<String> = visual_frame(&data, &options(), &layout)
             .unwrap()
             .iter()
@@ -905,7 +1052,7 @@ mod tests {
     fn stopped_shows_message_only() {
         let mut data = playing_state("x");
         data.state = PlayerState::Stopped;
-        let layout = Layout::new(80, BOTH, true);
+        let layout = Layout::new(80, 23, BOTH, true);
         let lines = visual_frame(&data, &options(), &layout).unwrap();
         assert_eq!(
             lines.iter().map(|l| strip(l)).collect::<Vec<_>>(),
