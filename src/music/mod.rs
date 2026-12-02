@@ -7,9 +7,11 @@ use tokio::process::Command;
 
 use eyre::{Result, bail, eyre};
 
+mod artwork;
 mod metadata;
 mod models;
 
+pub use artwork::*;
 pub use metadata::*;
 
 pub async fn is_running() -> Result<bool> {
