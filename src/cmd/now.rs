@@ -863,7 +863,14 @@ pub async fn now(options: NowOptions) -> Result<()> {
         .collect::<Result<Vec<_>>>();
 
     if watch {
-        execute!(stdout(), cursor::Show)?;
+        // The terminal echoes `^C` on the row below the frame; wipe it so
+        // the shell's prompt starts on a clean line (no zsh `%` marker).
+        execute!(
+            stdout(),
+            cursor::MoveToColumn(0),
+            terminal::Clear(terminal::ClearType::CurrentLine),
+            cursor::Show
+        )?;
     }
 
     Ok(())
