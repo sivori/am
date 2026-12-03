@@ -5,7 +5,10 @@
 use eyre::Result;
 use image::{RgbImage, imageops::FilterType};
 
-use super::{Color, Palette, RESET};
+use super::{
+    Color, Palette, RESET,
+    kitty::{self, ArtStyle},
+};
 
 /// Art is drawn `ART_COLS` cells wide and `ART_ROWS` cells tall. Each cell
 /// holds two vertically-stacked pixels (`▀` with fg = top, bg = bottom), and
@@ -16,19 +19,56 @@ pub const ART_ROWS: usize = 8;
 
 const UPPER_HALF: char = '▀';
 
+/// Longest side of the image uploaded for kitty graphics: about twice the
+/// art's on-screen size on a Retina display, and ~100 KB of PNG.
+const KITTY_PIXELS: u32 = 320;
+
 #[derive(Debug, Clone)]
 pub struct Artwork {
     /// `ART_ROWS` pre-rendered lines, each exactly `ART_COLS` cells wide.
     pub lines: Vec<String>,
     pub palette: Palette,
+    /// For kitty graphics: the image the `lines` refer to, to be sent to the
+    /// terminal once the cover is accepted.
+    pub upload: Option<Upload>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Upload {
+    pub image_id: u32,
+    /// The escape sequences that transmit the image.
+    pub command: String,
 }
 
 impl Artwork {
-    /// Decode PNG/JPEG bytes and pre-render them. CPU-bound: call from
+    /// Decode PNG/JPEG bytes and pre-render them in `style` (`Kitty` or
+    /// `Blocks`; `Auto` is treated as `Blocks`). CPU-bound: call from
     /// `spawn_blocking`.
     #[expect(clippy::cast_possible_truncation)]
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+    pub fn from_bytes(bytes: &[u8], style: ArtStyle) -> Result<Self> {
         let image = image::load_from_memory(bytes)?.to_rgb8();
+        let thumb = image::imageops::resize(&image, 24, 24, FilterType::Triangle);
+        let palette = pick_palette(&thumb);
+
+        if style == ArtStyle::Kitty {
+            let image_id = kitty::next_image_id();
+            let scaled = image::DynamicImage::ImageRgb8(image).resize(
+                KITTY_PIXELS,
+                KITTY_PIXELS,
+                FilterType::Lanczos3,
+            );
+            let mut png = Vec::new();
+            scaled.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
+
+            return Ok(Self {
+                lines: kitty::placeholder_lines(image_id, ART_COLS, ART_ROWS),
+                palette,
+                upload: Some(Upload {
+                    image_id,
+                    command: kitty::transmit(image_id, &png, ART_COLS, ART_ROWS),
+                }),
+            });
+        }
 
         let cells = image::imageops::resize(
             &image,
@@ -36,11 +76,11 @@ impl Artwork {
             (ART_ROWS * 2) as u32,
             FilterType::Triangle,
         );
-        let thumb = image::imageops::resize(&image, 24, 24, FilterType::Triangle);
 
         Ok(Self {
             lines: render_half_blocks(&cells),
-            palette: pick_palette(&thumb),
+            palette,
+            upload: None,
         })
     }
 }
@@ -192,13 +232,35 @@ mod tests {
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
 
-        let art = Artwork::from_bytes(&png).unwrap();
+        let art = Artwork::from_bytes(&png, ArtStyle::Blocks).unwrap();
         assert_eq!(art.lines.len(), ART_ROWS);
         assert!(
             art.lines
                 .iter()
                 .all(|l| l.matches(UPPER_HALF).count() == ART_COLS)
         );
+        assert!(art.upload.is_none());
+    }
+
+    #[test]
+    fn kitty_style_uploads_a_downscaled_png() {
+        let mut jpeg = Vec::new();
+        RgbImage::from_pixel(800, 800, Rgb([30, 120, 200]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpeg),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+
+        let art = Artwork::from_bytes(&jpeg, ArtStyle::Kitty).unwrap();
+        let upload = art.upload.expect("kitty art carries an upload");
+        assert_eq!(art.lines.len(), ART_ROWS);
+        assert!(upload.command.starts_with(&format!(
+            "\x1b_Ga=T,U=1,C=1,f=100,q=2,i={},c={ART_COLS},r={ART_ROWS},",
+            upload.image_id
+        )));
+        // PNG magic, base64-encoded, right after the first header.
+        assert!(upload.command.contains(";iVBORw0KGgo"));
     }
 
     #[test]

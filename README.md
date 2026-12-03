@@ -50,12 +50,15 @@ Dequarantine them with `xattr -d com.apple.quarantine <path>` and make them exec
 
 ## Watch mode visuals
 
-`am now --watch` shows the current track's album art beside the track info, drawn with half-block characters, plus a row of animated bars tinted with colours from the cover. The art comes straight from Music.app, so it needs no network access.
+`am now --watch` shows the current track's album art beside the track info, plus a row of animated bars tinted with colours from the cover. The art comes straight from Music.app, so it needs no network access.
 
 The bars are decorative: they move while music plays and settle when it pauses, but they are not an audio spectrum.
 
 - `--no-art` hides the album art
 - `--no-bars` hides the bars
+- `--art-style <auto|kitty|blocks>` chooses how the art is drawn
+
+In kitty and Ghostty the art is the real cover image at full resolution, through the kitty graphics protocol's Unicode placeholders. Elsewhere, and inside tmux or screen, it is drawn with coloured half-block characters. `auto` (the default) picks by terminal; pass `kitty` to force images in another terminal that supports Unicode placeholders.
 
 Both need a terminal with 24-bit colour. When colour is unavailable (for example, when output is piped), watch mode falls back to the plain layout.
 

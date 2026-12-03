@@ -7,8 +7,9 @@ use crate::{
     format,
     music::{self, PlayerState, Playlist, Track},
     visual::{
-        Artwork, Bars, Palette,
+        ArtStyle, Artwork, Bars, Palette,
         art::{ART_COLS, ART_ROWS},
+        kitty,
     },
 };
 
@@ -51,6 +52,10 @@ pub struct NowOptions {
     /// Hide the animated bars in watch mode
     #[arg(long)]
     pub no_bars: bool,
+
+    /// How to draw album art in watch mode
+    #[arg(long, value_enum, default_value_t = ArtStyle::Auto)]
+    pub art_style: ArtStyle,
 }
 
 /// Height of the bar animation, in terminal rows.
@@ -72,6 +77,8 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(83);
 struct Visuals {
     art: bool,
     bars: bool,
+    /// Resolved: `Kitty` or `Blocks`, never `Auto`.
+    style: ArtStyle,
 }
 
 impl Visuals {
@@ -89,6 +96,7 @@ impl Visuals {
         Some(Self {
             art: !options.no_art,
             bars: !options.no_bars,
+            style: options.art_style.resolve(),
         })
     }
 }
@@ -106,6 +114,9 @@ struct PlaybackState {
     /// Artwork for the current track has been requested but hasn't arrived;
     /// its space stays reserved so the text doesn't jump when it lands.
     artwork_pending: bool,
+    /// Kitty image currently uploaded to the terminal, deleted when the
+    /// cover changes so a long session doesn't pile up images.
+    kitty_image: Option<u32>,
     bars: Bars,
     last_frame: Option<Instant>,
     /// Terminal rows the previous frame occupied (after wrapping), so the
@@ -165,7 +176,7 @@ enum PlaybackStateDelta {
 async fn update_state(
     tx: &mpsc::Sender<PlaybackStateDelta>,
     rx_request_track: &mut mpsc::Receiver<bool>,
-    fetch_art: bool,
+    art_style: Option<ArtStyle>,
 ) -> Result<()> {
     let player_state = music::tell("player state").await?.parse::<PlayerState>()?;
 
@@ -222,8 +233,10 @@ async fn update_state(
 
             tx.send(PlaybackStateDelta::Track(track)).await?;
 
-            if fetch_art && let Some(id) = new_track_id {
-                spawn_artwork_fetch(tx.clone(), id);
+            if let Some(style) = art_style
+                && let Some(id) = new_track_id
+            {
+                spawn_artwork_fetch(tx.clone(), id, style);
             }
         }
 
@@ -249,16 +262,16 @@ async fn update_state(
 
 /// Read and decode the cover off the state loop, so a slow read never
 /// stalls the 5-second poll. Failures just mean "no art".
-fn spawn_artwork_fetch(tx: mpsc::Sender<PlaybackStateDelta>, track_id: String) {
+fn spawn_artwork_fetch(tx: mpsc::Sender<PlaybackStateDelta>, track_id: String, style: ArtStyle) {
     task::spawn(async move {
-        let artwork = fetch_artwork(&track_id).await.ok().flatten();
+        let artwork = fetch_artwork(&track_id, style).await.ok().flatten();
         let _ = tx
             .send(PlaybackStateDelta::Artwork(track_id, artwork))
             .await;
     });
 }
 
-async fn fetch_artwork(track_id: &str) -> Result<Option<Artwork>> {
+async fn fetch_artwork(track_id: &str, style: ArtStyle) -> Result<Option<Artwork>> {
     let Some(bytes) = music::get_current_artwork().await? else {
         return Ok(None);
     };
@@ -269,7 +282,7 @@ async fn fetch_artwork(track_id: &str) -> Result<Option<Artwork>> {
         return Ok(None);
     }
 
-    let artwork = task::spawn_blocking(move || Artwork::from_bytes(&bytes)).await??;
+    let artwork = task::spawn_blocking(move || Artwork::from_bytes(&bytes, style)).await??;
 
     Ok(Some(artwork))
 }
@@ -634,6 +647,14 @@ fn write_frame(
     Ok(used)
 }
 
+/// Send escape sequences straight to the terminal, outside any frame.
+fn send_raw(command: &str) -> Result<()> {
+    let mut raw = stdout().lock();
+    raw.write_all(command.as_bytes())?;
+    raw.flush()?;
+    Ok(())
+}
+
 /// Reset attributes, erase to the end of the row, and move to the next one.
 fn end_row(raw: &mut impl std::io::Write) -> Result<()> {
     queue!(
@@ -663,6 +684,9 @@ async fn receive_delta(
 
             if old_id != new_id {
                 data.artwork = None;
+                if let Some(image) = data.kitty_image.take() {
+                    send_raw(&kitty::delete(image))?;
+                }
                 data.artwork_pending = new_id.is_some() && data.visuals.is_some_and(|v| v.art);
 
                 if let Some(id) = new_id {
@@ -677,6 +701,13 @@ async fn receive_delta(
         PlaybackStateDelta::Artwork(id, artwork) => {
             // Ignore covers for a track we've already moved past.
             if data.track.as_ref().is_some_and(|t| t.id == *id) {
+                if let Some(image) = data.kitty_image.take() {
+                    send_raw(&kitty::delete(image))?;
+                }
+                if let Some(upload) = artwork.as_ref().and_then(|a| a.upload.as_ref()) {
+                    send_raw(&upload.command)?;
+                    data.kitty_image = Some(upload.image_id);
+                }
                 data.artwork.clone_from(artwork);
                 data.artwork_pending = false;
             }
@@ -721,7 +752,7 @@ async fn receive_delta(
 pub async fn now(options: NowOptions) -> Result<()> {
     let watch = options.watch;
     let visuals = Visuals::detect(&options);
-    let fetch_art = visuals.is_some_and(|v| v.art);
+    let art_style = visuals.and_then(|v| v.art.then_some(v.style));
 
     if watch {
         execute!(stdout(), cursor::Hide)?;
@@ -743,7 +774,7 @@ pub async fn now(options: NowOptions) -> Result<()> {
 
             loop {
                 tokio::select! {
-                    _ = intvl.tick() => update_state(&tx, &mut rx_request_track, fetch_art).await?,
+                    _ = intvl.tick() => update_state(&tx, &mut rx_request_track, art_style).await?,
                     _ = shutdown_rx.changed() => break,
                 }
             }
@@ -829,6 +860,7 @@ pub async fn now(options: NowOptions) -> Result<()> {
                 visuals,
                 artwork: None,
                 artwork_pending: false,
+                kitty_image: None,
                 bars: Bars::default(),
                 last_frame: None,
                 frame_height: 0,
@@ -883,6 +915,7 @@ mod tests {
     const BOTH: Visuals = Visuals {
         art: true,
         bars: true,
+        style: ArtStyle::Blocks,
     };
 
     fn strip(s: &str) -> String {
@@ -896,6 +929,7 @@ mod tests {
             bar_width: None,
             no_art: false,
             no_bars: false,
+            art_style: ArtStyle::Blocks,
         }
     }
 
@@ -918,6 +952,7 @@ mod tests {
             visuals: Some(BOTH),
             artwork: None,
             artwork_pending: true,
+            kitty_image: None,
             bars: Bars::new("ABC"),
             last_frame: None,
             frame_height: 0,
@@ -944,8 +979,8 @@ mod tests {
                 80,
                 23,
                 Visuals {
-                    art: true,
-                    bars: false
+                    bars: false,
+                    ..BOTH
                 },
                 true
             )

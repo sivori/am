@@ -7,9 +7,11 @@
 
 pub mod art;
 pub mod bars;
+pub mod kitty;
 
 pub use art::Artwork;
 pub use bars::Bars;
+pub use kitty::ArtStyle;
 
 pub const RESET: &str = "\x1b[0m";
 
