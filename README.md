@@ -10,6 +10,13 @@ A beautiful and feature-packed Apple Music CLI, written in [Rust](https://www.ru
 
 ## Installation
 
+> [!NOTE]
+> This is a fork of [ryanccn/am](https://github.com/ryanccn/am) that adds album art and animated bars to `am now --watch`. The crates.io package, the flake and the release downloads below are upstream's and do not include them. To get this fork, build it from source:
+>
+> ```bash
+> cargo install --locked --git https://github.com/sivori/am
+> ```
+
 ### Cargo
 
 You can install `am` with `cargo install` or `cargo binstall` from crates.io.
