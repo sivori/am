@@ -10,6 +10,13 @@ A beautiful and feature-packed Apple Music CLI, written in [Rust](https://www.ru
 
 ## Installation
 
+> [!NOTE]
+> This is a fork of [ryanccn/am](https://github.com/ryanccn/am) that adds album art and animated bars to `am now --watch`. The crates.io package, the flake and the release downloads below are upstream's and do not include them. To get this fork, build it from source:
+>
+> ```bash
+> cargo install --locked --git https://github.com/sivori/am
+> ```
+
 ### Cargo
 
 You can install `am` with `cargo install` or `cargo binstall` from crates.io.
@@ -41,12 +48,26 @@ Dequarantine them with `xattr -d com.apple.quarantine <path>` and make them exec
 
 ## Features
 
-- Beautiful now playing display
+- Beautiful now playing display, with album art and animated bars in watch mode
 - Playback controls (play, pause, toggle, resume, back, forward, next, previous)
 - Song.link generation
 - Discord rich presence
 - Launch agent installation
 - Shell completions
+
+## Watch mode visuals
+
+`am now --watch` shows the current track's album art beside the track info, plus a row of animated bars tinted with colours from the cover. The art comes straight from Music.app, so it needs no network access.
+
+The bars are decorative: they move while music plays and settle when it pauses, but they are not an audio spectrum.
+
+- `--no-art` hides the album art
+- `--no-bars` hides the bars
+- `--art-style <auto|kitty|blocks>` chooses how the art is drawn
+
+In kitty and Ghostty the art is the real cover image at full resolution, through the kitty graphics protocol's Unicode placeholders. Elsewhere, and inside tmux or screen, it is drawn with coloured half-block characters. `auto` (the default) picks by terminal; pass `kitty` to force images in another terminal that supports Unicode placeholders.
+
+Both need a terminal with 24-bit colour. When colour is unavailable (for example, when output is piped), watch mode falls back to the plain layout.
 
 ## Discord presence launch agent
 

@@ -16,6 +16,7 @@ mod format;
 mod http;
 mod music;
 mod rich_presence;
+mod visual;
 
 /// Beautiful and feature-packed Apple Music CLI
 #[derive(Parser, Debug)]
