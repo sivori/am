@@ -9,7 +9,6 @@ SPDX-License-Identifier: GPL-3.0-or-later
 ## Now
 
 ## Next
-- [ ] Review and merge the open Dependabot PRs (#1 cargo, #2 actions)
 - [ ] Merge upstream (`git fetch upstream`) now and then; keep the fork's diff small
 - [ ] Point `homepage`/`repository` in Cargo.toml at this fork if it ever ships its own builds
 
@@ -19,5 +18,6 @@ SPDX-License-Identifier: GPL-3.0-or-later
 - [ ] Covers bigger than 16×16 cells need more of kitty's row/column diacritics (`DIACRITICS` holds 16) @idea
 
 ## Done
+- [x] 2026-12-03 Merged the Dependabot updates (#1 cargo, #4 actions)
 - [x] 2026-12-03 Watch mode: album art, animated bars, full-resolution kitty covers
 - [x] 2026-12-03 Releases no longer run `cargo publish` (the crate is upstream's)
