@@ -18,7 +18,7 @@ repository = "https://github.com/ryanccn/am.git"
 [dependencies]
 anstream = "1.0.0"
 async-trait = "0.1.89"
-base64 = "0.22"
+base64 = "0.23"
 chrono = "0.4.44"
 clap = { version = "4.6.1", features = ["derive"] }
 clap_complete = "4.6.3"
